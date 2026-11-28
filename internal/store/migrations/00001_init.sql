@@ -11,6 +11,13 @@
 -- - Metadata only: no credential values (secret text, private or public key material), ever.
 -- - Column definitions come first and table constraints last: SQLite requires that order.
 --
+-- Tenant isolation is enforced by the schema, not left to the writers: every table below
+-- tenants carries tenant_id, and every reference to a parent or to a sync run is a composite
+-- foreign key that includes it, so a row can never point at another tenant's parent or run.
+-- SQLite needs an index on exactly the referenced columns, hence the UNIQUE (id, tenant_id) on
+-- each referenced table, redundant as it looks next to the primary key. A composite key with a
+-- NULL column isn't checked, which is what lets credentials and owners have two nullable parents.
+--
 -- Soft delete: rows that mirror something a sync observes in Graph (applications,
 -- service_principals, credentials, owners) are never removed by a sync. Each carries:
 --   first_seen_at     set on insert, never changed
@@ -44,6 +51,7 @@ CREATE TABLE sync_runs (
     status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'partial', 'auth_failed', 'failed')),
     error_message TEXT NULL, -- why a run ended partial/auth_failed/failed, shown by `status` (#18)
     CHECK ((status = 'running') = (finished_at IS NULL)),
+    UNIQUE (id, tenant_id), -- target of the composite last_seen_run foreign keys
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
 ) STRICT;
 
@@ -62,13 +70,15 @@ CREATE TABLE applications (
     last_seen_run_id INTEGER NOT NULL,
     deleted_at INTEGER NULL,
     UNIQUE (tenant_id, object_id),
+    UNIQUE (id, tenant_id), -- target of the composite parent foreign keys
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
-    FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
+    FOREIGN KEY (last_seen_run_id, tenant_id) REFERENCES sync_runs(id, tenant_id)
 ) STRICT;
 
--- The *_last_seen_run indexes serve the foreign key to sync_runs: without them, deleting a run
--- (a tenant purge cascades to all of its runs) scans each of these tables once per run.
-CREATE INDEX applications_last_seen_run ON applications (last_seen_run_id);
+-- The *_tenant_last_seen_run indexes serve both the foreign key to sync_runs (without them,
+-- deleting a run, as a tenant purge does for all of its runs, scans the table once per run) and
+-- the per-tenant sweep.
+CREATE INDEX applications_tenant_last_seen_run ON applications (tenant_id, last_seen_run_id);
 
 -- Lookup by client ID: the app behind an owned service principal, and credops' own
 -- registration for the self-credential alert (#26). Not UNIQUE: see service_principals.
@@ -92,17 +102,19 @@ CREATE TABLE service_principals (
     -- No UNIQUE on (tenant_id, app_id): a deleted and recreated SP gets a new object_id but the
     -- same app_id, and the soft-deleted row still holds the old one.
     UNIQUE (tenant_id, object_id),
+    UNIQUE (id, tenant_id), -- target of the composite parent foreign keys
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
-    FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
+    FOREIGN KEY (last_seen_run_id, tenant_id) REFERENCES sync_runs(id, tenant_id)
 ) STRICT;
 
 CREATE INDEX service_principals_tenant_app_id ON service_principals (tenant_id, app_id);
-CREATE INDEX service_principals_last_seen_run ON service_principals (last_seen_run_id);
+CREATE INDEX service_principals_tenant_last_seen_run ON service_principals (tenant_id, last_seen_run_id);
 
 -- A secret (Graph `passwordCredential`) or certificate (Graph `keyCredential`) on exactly one
 -- application or service principal. Metadata only.
 CREATE TABLE credentials (
     id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL, -- the parent's tenant; the composite foreign keys keep them equal
     application_id INTEGER NULL, -- set when the credential is on an app registration, NULL otherwise
     service_principal_id INTEGER NULL, -- set when the credential is on a service principal, NULL otherwise
     key_id TEXT NOT NULL, -- Graph `keyId`: the credential's stable identifier within its parent
@@ -119,22 +131,27 @@ CREATE TABLE credentials (
     deleted_at INTEGER NULL,
     CHECK ((application_id IS NULL) <> (service_principal_id IS NULL)),
     CHECK (is_saml_signing = 0 OR (kind = 'certificate' AND service_principal_id IS NOT NULL)),
-    UNIQUE (application_id, key_id),
-    UNIQUE (service_principal_id, key_id),
-    FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE,
-    FOREIGN KEY (service_principal_id) REFERENCES service_principals(id) ON DELETE CASCADE,
-    FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
+    -- tenant_id adds nothing to uniqueness (the parent determines it), but with it these indexes
+    -- match the parent foreign keys exactly, so deleting a parent finds its rows through them.
+    UNIQUE (application_id, tenant_id, key_id),
+    UNIQUE (service_principal_id, tenant_id, key_id),
+    -- No separate foreign key to tenants: the parent's implies it, and a purge reaches these
+    -- rows by cascading through the parent.
+    FOREIGN KEY (application_id, tenant_id) REFERENCES applications(id, tenant_id) ON DELETE CASCADE,
+    FOREIGN KEY (service_principal_id, tenant_id) REFERENCES service_principals(id, tenant_id) ON DELETE CASCADE,
+    FOREIGN KEY (last_seen_run_id, tenant_id) REFERENCES sync_runs(id, tenant_id)
 ) STRICT;
 
 -- `list --within` / `check --within` (#19, #20) scan live credentials by expiry.
 CREATE INDEX credentials_live_end_at ON credentials (end_at) WHERE deleted_at IS NULL;
-CREATE INDEX credentials_last_seen_run ON credentials (last_seen_run_id);
+CREATE INDEX credentials_tenant_last_seen_run ON credentials (tenant_id, last_seen_run_id);
 
 -- An Entra owner (Graph `owners`) of an application or service principal, as a snapshot taken
 -- at sync time. Used for routing later (§4.12, M4); often empty or stale in practice. Distinct
 -- from owned/foreign, which is about which tenant registered the app, not which people own it.
 CREATE TABLE owners (
     id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL, -- the parent's tenant; the composite foreign keys keep them equal
     application_id INTEGER NULL, -- set when this row is an owner of an app registration, NULL otherwise
     service_principal_id INTEGER NULL, -- set when this row is an owner of a service principal, NULL otherwise
     object_id TEXT NOT NULL, -- the owner's directory object ID
@@ -146,14 +163,17 @@ CREATE TABLE owners (
     last_seen_run_id INTEGER NOT NULL,
     deleted_at INTEGER NULL,
     CHECK ((application_id IS NULL) <> (service_principal_id IS NULL)),
-    UNIQUE (application_id, object_id),
-    UNIQUE (service_principal_id, object_id),
-    FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE,
-    FOREIGN KEY (service_principal_id) REFERENCES service_principals(id) ON DELETE CASCADE,
-    FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
+    -- tenant_id in these keys: see credentials.
+    UNIQUE (application_id, tenant_id, object_id),
+    UNIQUE (service_principal_id, tenant_id, object_id),
+    -- No separate foreign key to tenants: the parent's implies it, and a purge reaches these
+    -- rows by cascading through the parent.
+    FOREIGN KEY (application_id, tenant_id) REFERENCES applications(id, tenant_id) ON DELETE CASCADE,
+    FOREIGN KEY (service_principal_id, tenant_id) REFERENCES service_principals(id, tenant_id) ON DELETE CASCADE,
+    FOREIGN KEY (last_seen_run_id, tenant_id) REFERENCES sync_runs(id, tenant_id)
 ) STRICT;
 
-CREATE INDEX owners_last_seen_run ON owners (last_seen_run_id);
+CREATE INDEX owners_tenant_last_seen_run ON owners (tenant_id, last_seen_run_id);
 
 -- +goose Down
 
