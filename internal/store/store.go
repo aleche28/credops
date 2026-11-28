@@ -92,7 +92,7 @@ func open(ctx context.Context, path string) (_ *Store, err error) {
 	// Create the file ourselves so it gets 0600: left to SQLite it would follow the umask
 	// (usually 0644). SQLite gives the -wal and -shm files the database file's permissions.
 	// An existing file keeps its permissions.
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: the path is the operator's chosen store location, opening it is the point
 	if err != nil {
 		return nil, fmt.Errorf("create database file: %w", err)
 	}
