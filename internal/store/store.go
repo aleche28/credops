@@ -6,12 +6,15 @@ package store
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
@@ -29,6 +32,17 @@ const dsnParams = "_pragma=foreign_keys(1)" +
 	"&_pragma=journal_mode(WAL)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_txlock=immediate"
+
+// embedMigrations holds the goose migrations, compiled into the binary. Files keep their
+// directory in their name (migrations/00001_init.sql); see applyMigrations.
+//
+//go:embed migrations/*.sql
+var embedMigrations embed.FS
+
+// ErrSchemaTooNew is returned by Open when the database has migrations this binary doesn't
+// know, typically because a newer credops has already opened it. Running an older binary
+// against it could misread or damage data, so the store refuses (ADR-0003).
+var ErrSchemaTooNew = errors.New("database schema is newer than this credops")
 
 // Store is an open inventory database. It is safe for concurrent use.
 type Store struct {
@@ -71,6 +85,10 @@ func open(ctx context.Context, path string) (_ *Store, err error) {
 		return nil, fmt.Errorf("%q is not a directory", dir)
 	}
 
+	if err := checkLocalFileSystem(dir); err != nil {
+		return nil, fmt.Errorf("check local file system: %w", err)
+	}
+
 	// Create the file ourselves so it gets 0600: left to SQLite it would follow the umask
 	// (usually 0644). SQLite gives the -wal and -shm files the database file's permissions.
 	// An existing file keeps its permissions.
@@ -99,7 +117,59 @@ func open(ctx context.Context, path string) (_ *Store, err error) {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 
+	if err := applyMigrations(ctx, db); err != nil {
+		return nil, err
+	}
+
 	return &Store{db: db}, nil
+}
+
+// checkLocalFileSystem refuses a store directory on a network filesystem (NFS, SMB/CIFS, a
+// UNC path or a remote drive), where SQLite's locking is unreliable (design.md §4.7,
+// ADR-0003). Not implemented yet: #39.
+func checkLocalFileSystem(_ string) error {
+	return nil
+}
+
+// applyMigrations brings the schema up to the newest embedded migration, refusing a database
+// that is already newer than that.
+//
+// Two processes opening a brand-new database at the same moment can both see version 0 and
+// both try to migrate; goose's session lockers are Postgres-only. With _txlock=immediate the
+// second one waits, then fails on "table already exists". Unlikely in practice and fixed by
+// retrying, so it's left as is.
+func applyMigrations(ctx context.Context, db *sql.DB) error {
+	// goose looks for *.sql at the root of the FS, but embedded files keep their directory in
+	// their name: without Sub it finds nothing ("no migrations found").
+	migrations, err := fs.Sub(embedMigrations, "migrations")
+	if err != nil {
+		return fmt.Errorf("read embedded migrations: %w", err)
+	}
+
+	// WithDisableGlobalRegistry: ignore Go migrations registered via init() anywhere in the
+	// binary; ours are SQL only.
+	//
+	// Don't call p.Close(): it closes the *sql.DB it was given, which is the store's.
+	p, err := goose.NewProvider(goose.DialectSQLite3, db, migrations, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		return fmt.Errorf("create migration provider: %w", err)
+	}
+
+	current, target, err := p.GetVersions(ctx)
+	if err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	// goose's Up silently accepts a database newer than its migrations, so this check is the
+	// only thing enforcing the refusal.
+	if current > target {
+		return fmt.Errorf("%w: database is at version %d, this credops knows up to %d; upgrade credops",
+			ErrSchemaTooNew, current, target)
+	}
+
+	if _, err := p.Up(ctx); err != nil {
+		return fmt.Errorf("apply migrations: %w", err)
+	}
+	return nil
 }
 
 // Close closes the database.
