@@ -142,6 +142,11 @@ observations.
 partially completed or throttled sync must never be able to masquerade as "these 300
 applications were deleted".
 
+**Tenants are isolated in the schema itself.** Every table below the tenant carries the
+tenant, and every reference to a parent object or a sync run includes it, so a row can never
+point at another tenant's data, whatever code writes it. Decision record:
+[ADR-0004](adr/0004-enforce-tenant-isolation-with-composite-foreign-keys.md).
+
 ### 4.2 Objects monitored, and ownership
 
 Two distinct categories of service principal exist in any tenant, and conflating them
