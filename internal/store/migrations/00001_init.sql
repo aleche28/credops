@@ -66,6 +66,10 @@ CREATE TABLE applications (
     FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
 ) STRICT;
 
+-- The *_last_seen_run indexes serve the foreign key to sync_runs: without them, deleting a run
+-- (a tenant purge cascades to all of its runs) scans each of these tables once per run.
+CREATE INDEX applications_last_seen_run ON applications (last_seen_run_id);
+
 -- Lookup by client ID: the app behind an owned service principal, and credops' own
 -- registration for the self-credential alert (#26). Not UNIQUE: see service_principals.
 CREATE INDEX applications_tenant_app_id ON applications (tenant_id, app_id);
@@ -93,6 +97,7 @@ CREATE TABLE service_principals (
 ) STRICT;
 
 CREATE INDEX service_principals_tenant_app_id ON service_principals (tenant_id, app_id);
+CREATE INDEX service_principals_last_seen_run ON service_principals (last_seen_run_id);
 
 -- A secret (Graph `passwordCredential`) or certificate (Graph `keyCredential`) on exactly one
 -- application or service principal. Metadata only.
@@ -123,6 +128,7 @@ CREATE TABLE credentials (
 
 -- `list --within` / `check --within` (#19, #20) scan live credentials by expiry.
 CREATE INDEX credentials_live_end_at ON credentials (end_at) WHERE deleted_at IS NULL;
+CREATE INDEX credentials_last_seen_run ON credentials (last_seen_run_id);
 
 -- An Entra owner (Graph `owners`) of an application or service principal, as a snapshot taken
 -- at sync time. Used for routing later (§4.12, M4); often empty or stale in practice. Distinct
@@ -146,6 +152,8 @@ CREATE TABLE owners (
     FOREIGN KEY (service_principal_id) REFERENCES service_principals(id) ON DELETE CASCADE,
     FOREIGN KEY (last_seen_run_id) REFERENCES sync_runs(id)
 ) STRICT;
+
+CREATE INDEX owners_last_seen_run ON owners (last_seen_run_id);
 
 -- +goose Down
 

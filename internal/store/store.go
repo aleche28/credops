@@ -33,8 +33,7 @@ const dsnParams = "_pragma=foreign_keys(1)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_txlock=immediate"
 
-// embedMigrations holds the goose migrations, compiled into the binary. Files keep their
-// directory in their name (migrations/00001_init.sql); see applyMigrations.
+// embedMigrations holds the goose migrations, compiled into the binary.
 //
 //go:embed migrations/*.sql
 var embedMigrations embed.FS

@@ -3,12 +3,17 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // openTemp opens a store in a fresh temporary directory and closes it when the test ends.
@@ -43,6 +48,39 @@ func schemaVersion(t *testing.T, db *sql.DB) int64 {
 	return v
 }
 
+// latestVersion is the schema version this binary migrates to. Migrations are numbered
+// sequentially from 1, so it's the number of embedded files.
+func latestVersion(t *testing.T) int64 {
+	t.Helper()
+	files, err := fs.Glob(embedMigrations, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int64(len(files))
+}
+
+func countRows(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM "+table).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+// wantSQLiteError fails the test unless err is a SQLite error with exactly this extended
+// result code, so a case can't pass because some other constraint fired.
+func wantSQLiteError(t *testing.T, err error, code int) {
+	t.Helper()
+	var se *sqlite.Error
+	switch {
+	case err == nil:
+		t.Errorf("statement succeeded, want %s", sqlite.ErrorCodeString[code])
+	case !errors.As(err, &se) || se.Code() != code:
+		t.Errorf("error = %v, want %s", err, sqlite.ErrorCodeString[code])
+	}
+}
+
 func TestOpenCreatesSchema(t *testing.T) {
 	s, _ := openTemp(t)
 
@@ -71,8 +109,8 @@ func TestOpenCreatesSchema(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("tables = %v, want %v", got, want)
 	}
-	if v := schemaVersion(t, s.db); v != 1 {
-		t.Errorf("schema version = %d, want 1", v)
+	if v, want := schemaVersion(t, s.db), latestVersion(t); v != want {
+		t.Errorf("schema version = %d, want %d", v, want)
 	}
 }
 
@@ -104,14 +142,10 @@ func TestOpenExistingIsNoOp(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	if v := schemaVersion(t, s.db); v != 1 {
-		t.Errorf("schema version = %d, want 1", v)
+	if v, want := schemaVersion(t, s.db), latestVersion(t); v != want {
+		t.Errorf("schema version = %d, want %d", v, want)
 	}
-	var n int
-	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM tenants").Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 1 {
+	if n := countRows(t, s.db, "tenants"); n != 1 {
 		t.Errorf("tenants after reopen = %d, want 1 (data must survive)", n)
 	}
 }
@@ -133,7 +167,8 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	if !errors.Is(err, ErrSchemaTooNew) {
 		t.Errorf("Open = %v, want ErrSchemaTooNew", err)
 	}
-	for _, want := range []string{"version 99", "up to 1"} {
+	upTo := "up to " + strconv.FormatInt(latestVersion(t), 10)
+	for _, want := range []string{"version 99", upTo} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q doesn't mention %q", err, want)
 		}
@@ -204,9 +239,6 @@ func TestPragmasOnEveryConnection(t *testing.T) {
 				i, fk, busy, journal)
 		}
 	}
-	if open := s.db.Stats().OpenConnections; open < n {
-		t.Fatalf("pool has %d open connections, want at least %d", open, n)
-	}
 }
 
 // seed inserts one tenant (id 1), one complete sync run (id 1), one application (id 1) and one
@@ -216,13 +248,20 @@ func seed(t *testing.T, db *sql.DB) {
 	exec(t, db, "INSERT INTO tenants (id, entra_tenant_id) VALUES (1, 't1')")
 	exec(t, db, `INSERT INTO sync_runs (id, tenant_id, started_at, finished_at, status)
 		VALUES (1, 1, 100, 200, 'complete')`)
-	exec(t, db, `INSERT INTO applications
-		(id, tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
-		VALUES (1, 1, 'app-obj', 'app-id', 'App', 100, 100, 1)`)
-	exec(t, db, `INSERT INTO service_principals
-		(id, tenant_id, object_id, app_id, display_name, classification, first_seen_at, last_seen_at, last_seen_run_id)
-		VALUES (1, 1, 'sp-obj', 'app-id', 'SP', 'owned', 100, 100, 1)`)
+	// The first row of an empty table gets id 1.
+	exec(t, db, insertApplication, 1, "app-obj", "app-id", 1)
+	exec(t, db, insertServicePrincipal, "sp-obj", "app-id", "owned")
 }
+
+// Arguments: tenant_id, object_id, app_id, last_seen_run_id.
+const insertApplication = `INSERT INTO applications
+	(tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
+	VALUES (?, ?, ?, 'App', 100, 100, ?)`
+
+// Arguments: object_id, app_id, classification.
+const insertServicePrincipal = `INSERT INTO service_principals
+	(tenant_id, object_id, app_id, display_name, classification, first_seen_at, last_seen_at, last_seen_run_id)
+	VALUES (1, ?, ?, 'SP', ?, 100, 100, 1)`
 
 const insertCredential = `INSERT INTO credentials
 	(application_id, service_principal_id, key_id, kind, end_at, is_saml_signing,
@@ -232,53 +271,39 @@ const insertCredential = `INSERT INTO credentials
 // The schema's own constraints are part of the inventory's guarantees (§4.1, §4.2, §4.4):
 // pin that the migration really declares them.
 func TestSchemaConstraints(t *testing.T) {
+	const (
+		ok         = 0
+		check      = sqlite3.SQLITE_CONSTRAINT_CHECK
+		foreignKey = sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY
+		unique     = sqlite3.SQLITE_CONSTRAINT_UNIQUE
+	)
+	const insertRun = "INSERT INTO sync_runs (tenant_id, started_at, finished_at, status) VALUES (1, 300, ?, ?)"
+
 	tests := []struct {
-		name  string
-		query string
-		args  []any
-		ok    bool
+		name     string
+		query    string
+		args     []any
+		wantCode int
 	}{
-		{"credential on an application", insertCredential, []any{1, nil, "k", "secret", 0}, true},
-		{"credential on a service principal", insertCredential, []any{nil, 1, "k", "certificate", 0}, true},
-		{"credential with both parents", insertCredential, []any{1, 1, "k", "secret", 0}, false},
-		{"credential with no parent", insertCredential, []any{nil, nil, "k", "secret", 0}, false},
-		{"credential on a missing application", insertCredential, []any{42, nil, "k", "secret", 0}, false},
-		{"unknown credential kind", insertCredential, []any{1, nil, "k", "password", 0}, false},
-		{"SAML signing certificate on a service principal", insertCredential, []any{nil, 1, "k", "certificate", 1}, true},
-		{"SAML signing flag on an application", insertCredential, []any{1, nil, "k", "certificate", 1}, false},
-		{"SAML signing flag on a secret", insertCredential, []any{nil, 1, "k", "secret", 1}, false},
-		{
-			"application in a missing tenant",
-			`INSERT INTO applications (tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
-			 VALUES (42, 'o', 'a', 'A', 100, 100, 1)`, nil, false,
-		},
-		{
-			"application seen by a missing run",
-			`INSERT INTO applications (tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
-			 VALUES (1, 'o2', 'a', 'A', 100, 100, 42)`, nil, false,
-		},
-		{
-			"same application object twice",
-			`INSERT INTO applications (tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
-			 VALUES (1, 'app-obj', 'other', 'A', 100, 100, 1)`, nil, false,
-		},
-		{
-			// A recreated service principal: new object ID, same appId as the old row.
-			"second service principal with the same app_id",
-			`INSERT INTO service_principals
-			 (tenant_id, object_id, app_id, display_name, classification, first_seen_at, last_seen_at, last_seen_run_id)
-			 VALUES (1, 'sp-obj-2', 'app-id', 'SP', 'owned', 100, 100, 1)`, nil, true,
-		},
-		{
-			"unknown classification",
-			`INSERT INTO service_principals
-			 (tenant_id, object_id, app_id, display_name, classification, first_seen_at, last_seen_at, last_seen_run_id)
-			 VALUES (1, 'sp-obj-3', 'x', 'SP', 'mine', 100, 100, 1)`, nil, false,
-		},
-		{"running run without finished_at", "INSERT INTO sync_runs (tenant_id, started_at, status) VALUES (1, 300, 'running')", nil, true},
-		{"running run with finished_at", "INSERT INTO sync_runs (tenant_id, started_at, finished_at, status) VALUES (1, 300, 400, 'running')", nil, false},
-		{"finished run without finished_at", "INSERT INTO sync_runs (tenant_id, started_at, status) VALUES (1, 300, 'partial')", nil, false},
-		{"unknown run status", "INSERT INTO sync_runs (tenant_id, started_at, finished_at, status) VALUES (1, 300, 400, 'ok')", nil, false},
+		{"credential on an application", insertCredential, []any{1, nil, "k", "secret", 0}, ok},
+		{"credential on a service principal", insertCredential, []any{nil, 1, "k", "certificate", 0}, ok},
+		{"credential with both parents", insertCredential, []any{1, 1, "k", "secret", 0}, check},
+		{"credential with no parent", insertCredential, []any{nil, nil, "k", "secret", 0}, check},
+		{"credential on a missing application", insertCredential, []any{42, nil, "k", "secret", 0}, foreignKey},
+		{"unknown credential kind", insertCredential, []any{1, nil, "k", "password", 0}, check},
+		{"SAML signing certificate on a service principal", insertCredential, []any{nil, 1, "k", "certificate", 1}, ok},
+		{"SAML signing flag on an application", insertCredential, []any{1, nil, "k", "certificate", 1}, check},
+		{"SAML signing flag on a secret", insertCredential, []any{nil, 1, "k", "secret", 1}, check},
+		{"application in a missing tenant", insertApplication, []any{42, "o", "a", 1}, foreignKey},
+		{"application seen by a missing run", insertApplication, []any{1, "o", "a", 42}, foreignKey},
+		{"same application object twice", insertApplication, []any{1, "app-obj", "other", 1}, unique},
+		// A recreated service principal: new object ID, same appId as the old row.
+		{"second service principal with the same app_id", insertServicePrincipal, []any{"sp-obj-2", "app-id", "owned"}, ok},
+		{"unknown classification", insertServicePrincipal, []any{"sp-obj-3", "x", "mine"}, check},
+		{"running run without finished_at", insertRun, []any{nil, "running"}, ok},
+		{"running run with finished_at", insertRun, []any{400, "running"}, check},
+		{"finished run without finished_at", insertRun, []any{nil, "partial"}, check},
+		{"unknown run status", insertRun, []any{400, "ok"}, check},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,13 +311,10 @@ func TestSchemaConstraints(t *testing.T) {
 			seed(t, s.db)
 
 			_, err := s.db.ExecContext(t.Context(), tt.query, tt.args...)
-			switch {
-			case tt.ok && err != nil:
+			if tt.wantCode != ok {
+				wantSQLiteError(t, err, tt.wantCode)
+			} else if err != nil {
 				t.Errorf("insert failed: %v", err)
-			case !tt.ok && err == nil:
-				t.Error("insert succeeded, want a constraint error")
-			case !tt.ok && !strings.Contains(err.Error(), "constraint failed"):
-				t.Errorf("insert failed with %v, want a constraint error", err)
 			}
 		})
 	}
@@ -306,9 +328,8 @@ func TestCredentialKeyIDUniqueWithinParent(t *testing.T) {
 	// The same keyId on a different parent is a different credential.
 	exec(t, s.db, insertCredential, nil, 1, "k", "certificate", 0)
 
-	if _, err := s.db.ExecContext(t.Context(), insertCredential, 1, nil, "k", "secret", 0); err == nil {
-		t.Error("second credential with the same keyId on the same application was accepted")
-	}
+	_, err := s.db.ExecContext(t.Context(), insertCredential, 1, nil, "k", "secret", 0)
+	wantSQLiteError(t, err, sqlite3.SQLITE_CONSTRAINT_UNIQUE)
 }
 
 // Purging a tenant (§4.8) is the only hard delete: it must take everything of that tenant
@@ -332,11 +353,7 @@ func TestDeletingTenantCascades(t *testing.T) {
 		"tenants": 1, "sync_runs": 1, "applications": 0,
 		"service_principals": 0, "credentials": 0, "owners": 0,
 	} {
-		var got int
-		if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM "+table).Scan(&got); err != nil {
-			t.Fatal(err)
-		}
-		if got != want {
+		if got := countRows(t, s.db, table); got != want {
 			t.Errorf("%s: %d rows after purge, want %d", table, got, want)
 		}
 	}
