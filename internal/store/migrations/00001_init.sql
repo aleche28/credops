@@ -26,8 +26,8 @@
 --   deleted_at        NULL while present; set by the sweep
 -- An upsert sets last_seen_* and clears deleted_at, so an object that reappears (e.g. restored
 -- from the Entra recycle bin) is the same row. Only a run that finishes `complete` sweeps:
--- every row of the tenant whose last_seen_run_id is not that run gets deleted_at. The sweep is
--- per run, not per collection pass: a partial run deletes nothing.
+-- every row of the tenant whose last_seen_run_id is older than that run gets deleted_at. The
+-- sweep is per run, not per collection pass: a partial run deletes nothing.
 --
 -- Hard deletes happen only when a tenant is purged (§4.8): ON DELETE CASCADE from tenants
 -- removes everything that belongs to it.
