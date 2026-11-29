@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
@@ -45,7 +46,8 @@ var ErrSchemaTooNew = errors.New("database schema is newer than this credops")
 
 // Store is an open inventory database. It is safe for concurrent use.
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	now func() time.Time
 }
 
 // Open opens the store at path, creating the database file (mode 0600) if it doesn't exist.
@@ -120,7 +122,7 @@ func open(ctx context.Context, path string) (_ *Store, err error) {
 		return nil, err
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, now: time.Now}, nil
 }
 
 // checkLocalFileSystem refuses a store directory on a network filesystem (NFS, SMB/CIFS, a
