@@ -1,0 +1,38 @@
+version: 2
+
+updates:
+  # tools/ holds the dev tools (govulncheck) as a separate module, out of credops' own go.mod
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /tools
+    schedule:
+      interval: weekly
+      day: monday
+    # wait a few days before proposing a fresh release, so a compromised or broken
+    # version has time to be caught upstream; security updates are not delayed
+    cooldown:
+      default-days: 3
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # actions are pinned by commit SHA with a version comment, which Dependabot keeps in sync
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci
