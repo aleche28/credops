@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,12 +90,12 @@ func upsertInventory(t *testing.T, r *Run) inventory {
 // inventoryRows is how many rows upsertInventory puts in each observed table.
 var inventoryRows = map[string]int{"applications": 1, "service_principals": 1, "credentials": 2, "owners": 2}
 
-// wantInventoryLive fails the test unless all of tenant 1's inventory is live.
-func wantInventoryLive(t *testing.T, db *sql.DB) {
+// wantInventoryLive fails the test unless all of the tenant's inventory is live.
+func wantInventoryLive(t *testing.T, db *sql.DB, tenantID int64) {
 	t.Helper()
 	for table, want := range inventoryRows {
-		if n := liveRows(t, db, table, 1); n != want {
-			t.Errorf("tenant 1 live %s = %d, want %d", table, n, want)
+		if n := liveRows(t, db, table, tenantID); n != want {
+			t.Errorf("tenant %d live %s = %d, want %d", tenantID, table, n, want)
 		}
 	}
 }
@@ -483,7 +485,7 @@ func TestCompleteSweepKeepsSeen(t *testing.T) {
 	if !deleted.Valid {
 		t.Error("the application run 2 didn't see is still live")
 	}
-	wantInventoryLive(t, s.db)
+	wantInventoryLive(t, s.db, 1)
 }
 
 // A run that ends any other way than complete deletes nothing (design.md §4.4).
@@ -500,7 +502,7 @@ func TestFinishDoesNotSweep(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			wantInventoryLive(t, s.db)
+			wantInventoryLive(t, s.db, 1)
 		})
 	}
 }
@@ -515,7 +517,7 @@ func TestSweepIsPerTenant(t *testing.T) {
 	r2 := startRun(t, s, 2) // a newer run id, in tenant 2, seeing nothing
 	complete(t, r2)
 
-	wantInventoryLive(t, s.db)
+	wantInventoryLive(t, s.db, 1)
 }
 
 // An object that vanishes and comes back (e.g. restored from the recycle bin) is the same row,
@@ -553,5 +555,235 @@ func TestReappearanceAndDeletionTime(t *testing.T) {
 			t.Errorf("%s: %d rows, want %d (no new rows on reappearance)", table, n, want)
 		}
 	}
-	wantInventoryLive(t, s.db)
+	wantInventoryLive(t, s.db, 1)
+}
+
+// snapshot renders every row of sync_runs and the observed tables, to show a call changed
+// nothing.
+func snapshot(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var b strings.Builder
+	for _, table := range []string{"sync_runs", "applications", "service_principals", "credentials", "owners"} {
+		rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" ORDER BY id")
+		if err != nil {
+			t.Fatalf("snapshot %s: %v", table, err)
+		}
+		cols, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintln(&b, table, vals)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+	}
+	return b.String()
+}
+
+// countRunning counts a tenant's runs with status 'running'.
+func countRunning(t *testing.T, db *sql.DB, tenantID int64) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(t.Context(),
+		"SELECT count(*) FROM sync_runs WHERE tenant_id = ? AND status = 'running'", tenantID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Only a tenant's running run can write to its inventory (#42). Whichever way a run ended, an
+// upsert through it fails and changes nothing: neither an insert, nor an update that would
+// undelete a swept row or lower last_seen_run_id.
+func TestUpsertThroughEndedRun(t *testing.T) {
+	// Each returns run 1, ended, and the inventory it upserted.
+	ends := map[string]func(t *testing.T, s *Store) (*Run, inventory){
+		// The resurrection case: run 2 saw nothing and swept everything run 1 saw.
+		"completed and swept": func(t *testing.T, s *Store) (*Run, inventory) {
+			r1 := startRun(t, s, 1)
+			inv := upsertInventory(t, r1)
+			complete(t, r1)
+			complete(t, startRun(t, s, 1))
+			return r1, inv
+		},
+		"finished": func(t *testing.T, s *Store) (*Run, inventory) {
+			r1 := startRun(t, s, 1)
+			inv := upsertInventory(t, r1)
+			if err := r1.Finish(t.Context(), OutcomePartial, "throttled"); err != nil {
+				t.Fatal(err)
+			}
+			return r1, inv
+		},
+		// The overlap case: a newer run is running and has stamped the inventory.
+		"superseded": func(t *testing.T, s *Store) (*Run, inventory) {
+			r1 := startRun(t, s, 1)
+			inv := upsertInventory(t, r1)
+			upsertInventory(t, startRun(t, s, 1))
+			return r1, inv
+		},
+	}
+
+	end := time.Unix(3_000_000, 0)
+	upserts := map[string]func(ctx context.Context, r *Run, inv inventory) error{
+		"existing application": func(ctx context.Context, r *Run, _ inventory) error {
+			_, err := r.UpsertApplication(ctx, ApplicationInput{ObjectID: "app-obj", AppID: "app-id", DisplayName: "Late"})
+			return err
+		},
+		"new application": func(ctx context.Context, r *Run, _ inventory) error {
+			_, err := r.UpsertApplication(ctx, ApplicationInput{ObjectID: "new-obj", AppID: "new-id"})
+			return err
+		},
+		"existing service principal": func(ctx context.Context, r *Run, _ inventory) error {
+			_, err := r.UpsertServicePrincipal(ctx, ServicePrincipalInput{
+				ObjectID: "sp-obj", AppID: "app-id", DisplayName: "Late", Classification: ClassificationOwned,
+			})
+			return err
+		},
+		"credential on an application": func(ctx context.Context, r *Run, inv inventory) error {
+			return r.UpsertCredential(ctx, ApplicationParent(inv.app),
+				CredentialInput{KeyID: "key-1", Kind: CredentialSecret, EndAt: end})
+		},
+		"credential on a service principal": func(ctx context.Context, r *Run, inv inventory) error {
+			return r.UpsertCredential(ctx, ServicePrincipalParent(inv.sp),
+				CredentialInput{KeyID: "key-new", Kind: CredentialCertificate, EndAt: end})
+		},
+		"owner on an application": func(ctx context.Context, r *Run, inv inventory) error {
+			return r.UpsertOwner(ctx, ApplicationParent(inv.app),
+				OwnerInput{ObjectID: "user-obj", Type: OwnerUser, DisplayName: "Late"})
+		},
+		"owner on a service principal": func(ctx context.Context, r *Run, inv inventory) error {
+			return r.UpsertOwner(ctx, ServicePrincipalParent(inv.sp),
+				OwnerInput{ObjectID: "user-new", Type: OwnerUser, DisplayName: "Bob"})
+		},
+	}
+
+	for endName, endRun := range ends {
+		for upsertName, upsert := range upserts {
+			t.Run(endName+"/"+upsertName, func(t *testing.T) {
+				s, c := openRunStore(t)
+				r1, inv := endRun(t, s)
+				before := snapshot(t, s.db)
+
+				c.advance()
+				if err := upsert(t.Context(), r1, inv); !errors.Is(err, ErrRunFinished) {
+					t.Errorf("upsert = %v, want ErrRunFinished", err)
+				}
+				if after := snapshot(t, s.db); after != before {
+					t.Errorf("rows changed:\nbefore:\n%s\nafter:\n%s", before, after)
+				}
+			})
+		}
+	}
+}
+
+// Starting a run while one is still running ends the old one as failed, in the same
+// transaction: a tenant never has two running runs.
+func TestStartRunEndsStaleRun(t *testing.T) {
+	s, c := openRunStore(t)
+	r1 := startRun(t, s, 1)
+	startedAt := c.t.Unix()
+	c.advance()
+	r2 := startRun(t, s, 1)
+
+	want := runRow{
+		tenantID: 1, startedAt: startedAt,
+		finishedAt: sql.NullInt64{Int64: c.t.Unix(), Valid: true},
+		status:     "failed", errMsg: sql.NullString{String: supersededMsg, Valid: true},
+	}
+	if got := readRun(t, s.db, r1.runID); got != want {
+		t.Errorf("stale run = %+v, want %+v", got, want)
+	}
+	if got := readRun(t, s.db, r2.runID).status; got != "running" {
+		t.Errorf("new run status = %q, want running", got)
+	}
+	if n := countRunning(t, s.db, 1); n != 1 {
+		t.Errorf("tenant 1 has %d running runs, want 1", n)
+	}
+
+	// The superseded run can neither complete (and sweep) nor overwrite its outcome.
+	before := snapshot(t, s.db)
+	if err := r1.Complete(t.Context()); !errors.Is(err, ErrRunFinished) {
+		t.Errorf("Complete on the superseded run = %v, want ErrRunFinished", err)
+	}
+	if err := r1.Finish(t.Context(), OutcomePartial, "late"); !errors.Is(err, ErrRunFinished) {
+		t.Errorf("Finish on the superseded run = %v, want ErrRunFinished", err)
+	}
+	if after := snapshot(t, s.db); after != before {
+		t.Errorf("rows changed:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+
+	// The new run is unaffected.
+	upsertInventory(t, r2)
+	complete(t, r2)
+	wantInventoryLive(t, s.db, 1)
+}
+
+// The overlap from #42: an older run must not lower the stamp of an object a newer run saw, or
+// completing the newer run would sweep it.
+func TestOlderRunCannotUndoNewerRun(t *testing.T) {
+	s, _ := openRunStore(t)
+	older := startRun(t, s, 1)
+	newer := startRun(t, s, 1)
+	upsertInventory(t, newer)
+
+	if _, err := older.UpsertApplication(t.Context(),
+		ApplicationInput{ObjectID: "app-obj", AppID: "app-id"}); !errors.Is(err, ErrRunFinished) {
+		t.Errorf("older run's upsert = %v, want ErrRunFinished", err)
+	}
+	complete(t, newer)
+	wantInventoryLive(t, s.db, 1)
+}
+
+// A run left running by a crashed process doesn't block the next sync, even from a new
+// process.
+func TestCrashedRunDoesNotBlock(t *testing.T) {
+	s, path := openTemp(t)
+	exec(t, s.db, "INSERT INTO tenants (id, entra_tenant_id) VALUES (1, 't1')")
+	crashed := startRun(t, s, 1)
+	if err := s.Close(); err != nil { // the process dies without ending its run
+		t.Fatal(err)
+	}
+
+	s2, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	r := startRun(t, s2, 1)
+	upsertInventory(t, r)
+	complete(t, r)
+
+	if got := readRun(t, s2.db, crashed.runID); got.status != "failed" || got.errMsg.String != supersededMsg {
+		t.Errorf("crashed run = %+v, want failed with %q", got, supersededMsg)
+	}
+	wantInventoryLive(t, s2.db, 1)
+}
+
+// One running run per tenant, not per store: different tenants' runs run side by side.
+func TestRunsOfDifferentTenantsOverlap(t *testing.T) {
+	s, _ := openRunStore(t)
+	r1 := startRun(t, s, 1)
+	r2 := startRun(t, s, 2)
+	upsertInventory(t, r1)
+	upsertInventory(t, r2)
+
+	for _, tenant := range []int64{1, 2} {
+		if n := countRunning(t, s.db, tenant); n != 1 {
+			t.Errorf("tenant %d has %d running runs, want 1", tenant, n)
+		}
+	}
+	complete(t, r1)
+	complete(t, r2)
+	wantInventoryLive(t, s.db, 1)
+	wantInventoryLive(t, s.db, 2)
 }

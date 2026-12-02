@@ -36,7 +36,8 @@ type ServicePrincipalInput struct {
 const upsertServicePrincipal = `INSERT INTO service_principals
 	(tenant_id, object_id, app_id, display_name, app_owner_organization_id, classification,
 	 first_seen_at, last_seen_at, last_seen_run_id)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8)
+	SELECT $1, $2, $3, $4, $5, $6, $7, $7, $8
+	` + runIsRunning + "$8" + `
 	ON CONFLICT (tenant_id, object_id) DO UPDATE SET
 		app_id = excluded.app_id,
 		display_name = excluded.display_name,
@@ -48,7 +49,8 @@ const upsertServicePrincipal = `INSERT INTO service_principals
 	RETURNING id`
 
 // UpsertServicePrincipal records that this run saw the service principal: a new row the first
-// time, otherwise the existing one, updated, marked seen by this run and undeleted.
+// time, otherwise the existing one, updated, marked seen by this run and undeleted. If the run
+// is no longer running, it writes nothing and returns ErrRunFinished.
 func (r *Run) UpsertServicePrincipal(ctx context.Context, in ServicePrincipalInput) (ServicePrincipalID, error) {
 	if in.ObjectID == "" {
 		return 0, errors.New("upsert service principal: empty object ID")
@@ -58,7 +60,7 @@ func (r *Run) UpsertServicePrincipal(ctx context.Context, in ServicePrincipalInp
 		r.tenantID, in.ObjectID, in.AppID, in.DisplayName, nullString(in.AppOwnerOrganizationID),
 		in.Classification, r.store.now().Unix(), r.runID,
 	).Scan(&id)
-	if err != nil {
+	if err = runFinished(err); err != nil {
 		return 0, fmt.Errorf("upsert service principal %s: %w", in.ObjectID, err)
 	}
 	return id, nil

@@ -40,7 +40,8 @@ type CredentialInput struct {
 const upsertCredential = `INSERT INTO credentials
 	(tenant_id, application_id, service_principal_id, key_id, kind, display_name, start_at, end_at,
 	 usage, custom_key_identifier, is_saml_signing, first_seen_at, last_seen_at, last_seen_run_id)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)
+	SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13
+	` + runIsRunning + "$13" + `
 	ON CONFLICT (application_id, tenant_id, key_id) DO UPDATE SET ` + credentialUpdates + `
 	ON CONFLICT (service_principal_id, tenant_id, key_id) DO UPDATE SET ` + credentialUpdates
 
@@ -60,7 +61,8 @@ const credentialUpdates = //nolint:gosec // G101: SQL column names, not a creden
 // UpsertCredential records that this run saw the credential on parent: a new row the first
 // time, otherwise the existing one, updated, marked seen by this run and undeleted. Upsert the
 // parent in this run too, or completing it sweeps the parent and leaves this row live. Only
-// the tenant match is enforced.
+// the tenant match is enforced. If the run is no longer running, it writes nothing and returns
+// ErrRunFinished.
 func (r *Run) UpsertCredential(ctx context.Context, parent Parent, in CredentialInput) error {
 	if in.KeyID == "" {
 		return errors.New("upsert credential: empty key ID")
@@ -75,11 +77,11 @@ func (r *Run) UpsertCredential(ctx context.Context, parent Parent, in Credential
 	}
 
 	appID, spID := parent.columns()
-	_, err := r.store.db.ExecContext(ctx, upsertCredential,
+	err := wroteOne(r.store.db.ExecContext(ctx, upsertCredential,
 		r.tenantID, appID, spID, in.KeyID, in.Kind, nullString(in.DisplayName),
 		nullTime(in.StartAt), in.EndAt.Unix(), nullString(in.Usage),
 		nullString(in.CustomKeyIdentifier), in.IsSAMLSigning, r.store.now().Unix(), r.runID,
-	)
+	))
 	if err != nil {
 		return fmt.Errorf("upsert credential %s: %w", in.KeyID, err)
 	}

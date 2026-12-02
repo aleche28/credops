@@ -58,6 +58,9 @@ CREATE TABLE sync_runs (
 -- "Last successful sync per tenant" (§4.4) and "latest run" lookups.
 CREATE INDEX sync_runs_tenant_started ON sync_runs (tenant_id, started_at);
 
+-- Enforce the rule "only one running sync per tenant"
+CREATE UNIQUE INDEX sync_runs_one_running ON sync_runs (tenant_id) WHERE status = 'running';
+
 -- An app registration (Graph `application`) in a tenant.
 CREATE TABLE applications (
     id INTEGER PRIMARY KEY,

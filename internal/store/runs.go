@@ -31,20 +31,52 @@ const (
 	statusComplete = "complete"
 )
 
-// ErrRunFinished is returned when ending a run that has already been completed or finished.
+// supersededMsg is the error message of a run that StartRun ended because it was still running.
+const supersededMsg = "still running when a newer run started (process crashed or overlapping sync)"
+
+// runIsRunning is the tail of every upsert's SELECT: the statement's run-id placeholder is
+// appended to it. No row means no insert and no update, so only a running run can write to its
+// tenant's inventory; the sweep and the one-running-run index (#42) rely on that.
+const runIsRunning = "FROM sync_runs WHERE status = 'running' AND id = "
+
+// ErrRunFinished is returned when ending, or upserting through, a run that is no longer
+// running: it completed, finished, or a newer run of its tenant superseded it.
 var ErrRunFinished = errors.New("run is not running (already finished?)")
 
-// StartRun creates a new sync run with a unique id and marks it 'running'
+// StartRun creates a new sync run with a unique id and marks it 'running'. A tenant has at
+// most one running run, and only that run can write to its inventory: if one is still running,
+// StartRun ends it as failed in the same transaction. The store can't tell a crashed run from a
+// live one, so a live one loses too; its next upsert or end returns ErrRunFinished. Keeping two
+// syncs of a tenant from overlapping in the first place is the lease's job (design.md §4.6).
 func (s *Store) StartRun(ctx context.Context, tenantID int64) (*Run, error) {
-	query := `INSERT INTO sync_runs (tenant_id, started_at, status)
-		VALUES ($1, $2, $3) RETURNING id;`
-	row := s.db.QueryRowContext(ctx, query, tenantID, s.now().Unix(), statusRunning)
-	var runID int64
-	err := row.Scan(&runID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("start run: %w", err)
 	}
+	defer func() { _ = tx.Rollback() }() // after Commit it's a no-op returning sql.ErrTxDone
 
+	now := s.now().Unix()
+
+	// First, or the insert would hit sync_runs_one_running. 'running' is a literal so the
+	// planner can use that partial index: it can't prove a bound parameter matches its WHERE.
+	endStale := `UPDATE sync_runs
+		SET status = $1, finished_at = $2, error_message = $3
+		WHERE tenant_id = $4 AND status = 'running'`
+	if _, err := tx.ExecContext(ctx, endStale,
+		string(OutcomeFailed), now, supersededMsg, tenantID); err != nil {
+		return nil, fmt.Errorf("start run: end stale run: %w", err)
+	}
+
+	insert := `INSERT INTO sync_runs (tenant_id, started_at, status)
+		VALUES ($1, $2, $3) RETURNING id`
+	var runID int64
+	if err := tx.QueryRowContext(ctx, insert, tenantID, now, statusRunning).Scan(&runID); err != nil {
+		return nil, fmt.Errorf("start run: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("start run: %w", err)
+	}
 	return &Run{store: s, tenantID: tenantID, runID: runID}, nil
 }
 
@@ -55,11 +87,11 @@ const sweepSet = ` SET deleted_at = $1
 // sweepStatements soft-delete, in each observed table, every live row of a tenant that a
 // completing run did not see. Arguments: now, tenant_id, the completing run's id.
 //
-// "Not seen" is last_seen_run_id < run rather than <>, so completing a run leaves alone the
-// rows a newer run has stamped. That doesn't make overlapping runs safe: an older run's upsert
-// lowers the stamp again, and the newer run then sweeps a row it saw. Preventing overlap is
-// the lease's job (design.md §4.6). Run ids only grow within a tenant: SQLite reuses a rowid
-// only after the highest row is deleted, which happens only when its whole tenant is purged.
+// Runs of a tenant can't overlap in the inventory: only its single running run can upsert (see
+// StartRun), so last_seen_run_id is only ever raised to the newest run, and a superseded run
+// can neither write nor complete. "Not seen" is last_seen_run_id < run as a second line of
+// defence. Run ids only grow within a tenant: SQLite reuses a rowid only after the highest row
+// is deleted, which happens only when its whole tenant is purged.
 //
 // deleted_at IS NULL keeps the time an object first went missing. Order doesn't matter: a
 // soft delete cascades nothing, and the children of a vanished parent weren't seen either.
@@ -120,6 +152,30 @@ func (r *Run) Finish(ctx context.Context, outcome Outcome, msg string) error {
 	return nil
 }
 
+// wroteOne turns the result of a statement guarded by its run's status into ErrRunFinished
+// when it changed no row. Pass ExecContext's results straight through.
+func wroteOne(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrRunFinished
+	}
+	return nil
+}
+
+// runFinished is wroteOne for a guarded statement that RETURNING rows: no row is no write.
+func runFinished(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRunFinished
+	}
+	return err
+}
+
 // execer is what *sql.DB and *sql.Tx share, so a run can end inside or outside a transaction.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -128,19 +184,8 @@ type execer interface {
 // end moves the run from running to status. A run ends once: if it is no longer running, end
 // changes nothing and returns ErrRunFinished.
 func (r *Run) end(ctx context.Context, db execer, status string, finishedAt int64, errMsg sql.NullString) error {
-	res, err := db.ExecContext(ctx, `UPDATE sync_runs
+	return wroteOne(db.ExecContext(ctx, `UPDATE sync_runs
 		SET status = $1, finished_at = $2, error_message = $3
 		WHERE id = $4 AND status = $5`,
-		status, finishedAt, errMsg, r.runID, statusRunning)
-	if err != nil {
-		return err
-	}
-	updated, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated != 1 {
-		return ErrRunFinished
-	}
-	return nil
+		status, finishedAt, errMsg, r.runID, statusRunning))
 }
