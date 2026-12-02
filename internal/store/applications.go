@@ -21,7 +21,8 @@ type ApplicationInput struct {
 // Arguments: tenant_id, object_id, app_id, display_name, now, run id.
 const upsertApplication = `INSERT INTO applications
 	(tenant_id, object_id, app_id, display_name, first_seen_at, last_seen_at, last_seen_run_id)
-	VALUES ($1, $2, $3, $4, $5, $5, $6)
+	SELECT $1, $2, $3, $4, $5, $5, $6
+	` + runIsRunning + "$6" + `
 	ON CONFLICT (tenant_id, object_id) DO UPDATE SET
 		app_id = excluded.app_id,
 		display_name = excluded.display_name,
@@ -31,7 +32,8 @@ const upsertApplication = `INSERT INTO applications
 	RETURNING id`
 
 // UpsertApplication records that this run saw the application: a new row the first time,
-// otherwise the existing one, updated, marked seen by this run and undeleted.
+// otherwise the existing one, updated, marked seen by this run and undeleted. If the run is no
+// longer running, it writes nothing and returns ErrRunFinished.
 func (r *Run) UpsertApplication(ctx context.Context, in ApplicationInput) (ApplicationID, error) {
 	if in.ObjectID == "" {
 		return 0, errors.New("upsert application: empty object ID")
@@ -40,7 +42,7 @@ func (r *Run) UpsertApplication(ctx context.Context, in ApplicationInput) (Appli
 	err := r.store.db.QueryRowContext(ctx, upsertApplication,
 		r.tenantID, in.ObjectID, in.AppID, in.DisplayName, r.store.now().Unix(), r.runID,
 	).Scan(&id)
-	if err != nil {
+	if err = runFinished(err); err != nil {
 		return 0, fmt.Errorf("upsert application %s: %w", in.ObjectID, err)
 	}
 	return id, nil

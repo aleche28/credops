@@ -340,6 +340,20 @@ func TestSchemaConstraints(t *testing.T) {
 	}
 }
 
+// sync_runs_one_running backs StartRun: at most one running run per tenant (#42).
+func TestOneRunningRunPerTenant(t *testing.T) {
+	s, _ := openTemp(t)
+	seed(t, s.db)
+	const insertRun = "INSERT INTO sync_runs (tenant_id, started_at, status) VALUES (?, 300, 'running')"
+	exec(t, s.db, insertRun, 1)
+
+	_, err := s.db.ExecContext(t.Context(), insertRun, 1)
+	wantSQLiteError(t, err, sqlite3.SQLITE_CONSTRAINT_UNIQUE)
+	exec(t, s.db, insertRun, 2) // another tenant
+	exec(t, s.db, `INSERT INTO sync_runs (tenant_id, started_at, finished_at, status)
+		VALUES (1, 300, 400, 'failed')`) // ended runs don't count
+}
+
 func TestCredentialKeyIDUniqueWithinParent(t *testing.T) {
 	s, _ := openTemp(t)
 	seed(t, s.db)
