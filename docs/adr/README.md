@@ -16,4 +16,5 @@ An ADR records one decision: the context, the options we considered, what we cho
 | [0002](0002-use-go-and-cobra-for-the-cli.md) | Use Go for the implementation and cobra for the CLI | Accepted | 2026-11-26 |
 | [0003](0003-use-sqlite-via-modernc-for-the-embedded-store.md) | Use SQLite via modernc.org/sqlite for the embedded store, with goose migrations | Accepted | 2026-11-27 |
 | [0004](0004-enforce-tenant-isolation-with-composite-foreign-keys.md) | Enforce tenant isolation in the inventory schema with composite foreign keys | Accepted | 2026-11-29 |
+| [0005](0005-use-a-hand-edited-yaml-file-for-configuration.md) | Use a hand-edited YAML file for configuration, referencing credentials and never containing them | Accepted | 2026-12-04 |
 <!-- adr-index:end -->
