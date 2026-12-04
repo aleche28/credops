@@ -2,7 +2,7 @@
 
 **Status:** Draft — M1 in progress, only the CLI skeleton is implemented
 **Author:** Alessio Chessa
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-04
 **License:** MIT
 
 ---
@@ -379,6 +379,14 @@ configuration.
 The failure mode being avoided is an operator setting an override from the CLI, the agent
 reloading its file, and the change silently evaporating — or worse, not evaporating but
 being silently shadowed.
+
+The configuration file is YAML: `config.yaml` in a `credops` directory under
+the OS user config directory, overridden by `--config` or `CREDOPS_CONFIG`. Only the
+operator edits it; credops never writes it. It is decoded strictly, so unknown and duplicate
+keys are errors, and it carries a schema `version`. Each tenant names its authentication
+method and references its certificate or secret by file or environment variable. The file
+never contains a credential value. Decision record:
+[ADR-0005](adr/0005-use-a-hand-edited-yaml-file-for-configuration.md).
 
 **`explain` is the feature that makes layered configuration survivable.** Two forms:
 
