@@ -63,7 +63,7 @@ func locate(flag string, env Env) (location, error) {
 	}
 	dir, err := env.UserConfigDir()
 	if err != nil {
-		// No default location means no file there: a command that can do without one may.
+		// No default location means no default file: a command that doesn't need one carries on.
 		return location{}, fmt.Errorf("%w: no default location (%w); name one with --config or %s",
 			ErrNotFound, err, EnvVar)
 	}
