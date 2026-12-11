@@ -2,7 +2,7 @@
 
 **Status:** Draft — M1 in progress, only the CLI skeleton is implemented
 **Author:** Alessio Chessa
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-11
 **License:** MIT
 
 ---
@@ -185,6 +185,15 @@ This split is deliberate and is the single most important adoption decision in t
 document. Tenant-wide application *write* permission is effectively a privilege-escalation
 path; no security team will grant it to an unattended daemon. Granting it to a human who
 already holds it is an easy approval.
+
+**The scopes.** The sync runs with two application permissions: `Application.Read.All` for
+applications, service principals, their credentials and service-principal owners, and
+`User.ReadBasic.All` for the name, mail and UPN of owners that are users. In M1 the
+registration requests nothing else. Management (M6) adds the delegated
+`Application.ReadWrite.All` permission, whose reach is bounded by the operator's own roles
+and ownership. credops never requests directory-wide permissions or app-only write.
+Decision record:
+[ADR-0006](adr/0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md).
 
 **The agent's own credentials never leave the agent's host.** The state store contains
 inventory metadata only. A teammate's CLI reads the inventory and uses their own delegated
@@ -535,7 +544,9 @@ without a live tenant.
 1. **Exact Graph permission scopes.** The design requires a least-privilege *read* set
    covering applications, service principals and owners, plus a delegated set for writes.
    The precise scope names must be confirmed against current Graph documentation rather than
-   assumed.
+   assumed. *Resolved:* `Application.Read.All` and `User.ReadBasic.All` for the sync, delegated
+   `Application.ReadWrite.All` for management
+   ([ADR-0006](adr/0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md)).
 2. **Change tracking.** Whether Microsoft Graph offers delta / change-tracking for
    applications and service principals — and with what caveats — needs verification. It
    materially affects §4.16.
