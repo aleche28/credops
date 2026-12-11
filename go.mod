@@ -2,7 +2,7 @@ module github.com/aleche28/credops
 
 go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/pressly/goose/v3 v3.30.2
