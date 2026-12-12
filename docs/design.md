@@ -2,7 +2,7 @@
 
 **Status:** Draft — M1 in progress, only the CLI skeleton is implemented
 **Author:** Alessio Chessa
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-12
 **License:** MIT
 
 ---
@@ -477,8 +477,10 @@ Target: thousands of applications across many tenants.
 - **Throttling is expected.** Graph will push back. Sync must back off, remain resumable,
   and record partial completion honestly (§4.4).
 - **Incremental and full reconciliation.** Frequent cheap incremental passes, plus a
-  periodic full reconcile that catches deletions and drift. Whether Graph offers
-  change-tracking for applications and service principals is an open question (§7).
+  periodic full reconcile that catches deletions and drift. M1 ships the full reconcile
+  only. Whether Graph offers change-tracking for applications and service principals, and
+  whether credops uses it, is an open question (§7), deferred past the MVP.
+  Decision record: [ADR-0007](adr/0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md).
 - **Request shaping.** Fetch only the fields the inventory needs; avoid expensive expansions.
 - Collection is staggered across tenants rather than fired simultaneously.
 
@@ -549,7 +551,8 @@ without a live tenant.
    ([ADR-0006](adr/0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md)).
 2. **Change tracking.** Whether Microsoft Graph offers delta / change-tracking for
    applications and service principals — and with what caveats — needs verification. It
-   materially affects §4.16.
+   materially affects §4.16. *Deferred:* M1 uses full sync only, and this question moves to
+   "Later" ([ADR-0007](adr/0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md)).
 3. **Teams delivery mechanism.** Which incoming-webhook mechanism is current for Teams needs
    checking before implementation; do not assume.
 4. **Notification opt-in flag name.** TBD.
@@ -617,3 +620,10 @@ workflow.
 ### M7 — Key Vault and hygiene
 
 Key Vault secrets and certificates; hygiene findings beyond expiry; rotate-into-vault.
+
+### Later
+
+Not yet placed in a milestone.
+
+- Incremental sync through Graph delta queries (§4.16, §7.2). M1 syncs with full passes only
+  ([ADR-0007](adr/0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md)).

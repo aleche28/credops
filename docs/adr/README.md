@@ -18,4 +18,5 @@ An ADR records one decision: the context, the options we considered, what we cho
 | [0004](0004-enforce-tenant-isolation-with-composite-foreign-keys.md) | Enforce tenant isolation in the inventory schema with composite foreign keys | Accepted | 2026-11-29 |
 | [0005](0005-use-a-hand-edited-yaml-file-for-configuration.md) | Use a hand-edited YAML file for configuration, referencing credentials and never containing them | Accepted | 2026-12-04 |
 | [0006](0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md) | Request Application.Read.All and User.ReadBasic.All for the read-only sync, and delegated Application.ReadWrite.All only for management | Accepted | 2026-12-11 |
+| [0007](0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md) | Ship full sync only in M1, and defer the delta-query decision past the MVP | Accepted | 2026-12-12 |
 <!-- adr-index:end -->
