@@ -195,6 +195,12 @@ and ownership. credops never requests directory-wide permissions or app-only wri
 Decision record:
 [ADR-0006](adr/0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md).
 
+**Getting a token.** The sync gets app-only tokens for Microsoft Graph through `azidentity`,
+with a client secret or a client certificate, from the public cloud only. A certificate is a
+PEM file with an unencrypted key, or a PFX file, optionally with a password; its key must be
+RSA. Tokens are cached in memory, never on disk. Decision record:
+[ADR-0008](adr/0008-use-azidentity-for-app-only-tokens-reading-pem-and-pfx-certificates.md).
+
 **The agent's own credentials never leave the agent's host.** The state store contains
 inventory metadata only. A teammate's CLI reads the inventory and uses their own delegated
 identity for writes, so a read-only teammate holds no privileged material at all.
@@ -395,7 +401,9 @@ operator edits it; credops never writes it. It is decoded strictly, so unknown a
 keys are errors, and it carries a schema `version`. Each tenant names its authentication
 method and references its certificate or secret by file or environment variable. The file
 never contains a credential value. Decision record:
-[ADR-0005](adr/0005-use-a-hand-edited-yaml-file-for-configuration.md).
+[ADR-0005](adr/0005-use-a-hand-edited-yaml-file-for-configuration.md). A certificate password
+applies only to a PFX file
+([ADR-0008](adr/0008-use-azidentity-for-app-only-tokens-reading-pem-and-pfx-certificates.md)).
 
 **`explain` is the feature that makes layered configuration survivable.** Two forms:
 
@@ -627,3 +635,5 @@ Not yet placed in a milestone.
 
 - Incremental sync through Graph delta queries (§4.16, §7.2). M1 syncs with full passes only
   ([ADR-0007](adr/0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md)).
+- Sovereign clouds (§4.3): a configurable token authority and Graph endpoint. M1
+  authenticates against the public cloud only ([ADR-0008](adr/0008-use-azidentity-for-app-only-tokens-reading-pem-and-pfx-certificates.md)).
