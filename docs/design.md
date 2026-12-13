@@ -200,6 +200,9 @@ with a client secret or a client certificate, from the public cloud only. A cert
 PEM file with an unencrypted key, or a PFX file, optionally with a password; its key must be
 RSA. Tokens are cached in memory, never on disk. Decision record:
 [ADR-0008](adr/0008-use-azidentity-for-app-only-tokens-reading-pem-and-pfx-certificates.md).
+A failed token request is classified by Entra's response, not by the error type azidentity
+returns
+([ADR-0010](adr/0010-attach-tenants-with-tenant-attach-and-record-the-last-authentication-result.md)).
 
 **The agent's own credentials never leave the agent's host.** The state store contains
 inventory metadata only. A teammate's CLI reads the inventory and uses their own delegated
@@ -232,6 +235,11 @@ manufactures false confidence. Therefore:
 This alert is **generated from local inventory state**, not from a Graph call — necessarily,
 because once the tool's own secret has expired it can no longer call Graph to discover that
 fact. It is evaluated on every CLI invocation and at every agent start.
+
+For each tenant, the store records the client ID credops authenticates as, and the
+thumbprint of its certificate when it uses one. Every credential on that application counts
+as credops' own, and the thumbprint picks out the certificate in use
+([ADR-0010](adr/0010-attach-tenants-with-tenant-attach-and-record-the-last-authentication-result.md)).
 
 The alert is **displayed on every CLI run, sent to every configured channel, and cannot be
 suppressed**. The only way to silence it for a tenant is to detach that tenant (§4.8).
@@ -274,6 +282,13 @@ store's directory and refuses a network filesystem (NFS, SMB/CIFS, a UNC path or
 drive), pointing the operator to shared mode. Decision record:
 [ADR-0003](adr/0003-use-sqlite-via-modernc-for-the-embedded-store.md).
 
+The embedded store is `credops.db` under the platform's user data directory
+(`$XDG_DATA_HOME/credops/` or `~/.local/share/credops/` on Linux,
+`~/Library/Application Support/credops/` on macOS, `%LocalAppData%\credops\` on Windows),
+which credops creates with mode 0700. The configuration file's `store.path` overrides it; a
+directory named there must already exist. Decision record:
+[ADR-0009](adr/0009-keep-the-embedded-store-in-the-user-data-directory-overridable-in-config.md).
+
 Shared mode needs no custom authentication system: access to the store is governed by the
 store, and access to Entra is governed by each operator's own identity.
 
@@ -281,6 +296,14 @@ store, and access to Entra is governed by each operator's own identity.
 
 **Attach.** A guided onboarding flow (§4.14) produces the artifacts a tenant administrator
 needs to review and approve.
+
+`credops tenant attach <alias>...` attaches tenants already in the configuration file: it
+records each one in the store, loads its credential and requests a token. A tenant is
+attached even when authentication fails. Its row records the result (`ok`, `rejected`,
+`credential_error` or `unavailable`) with a one-line reason, and attach and every sync
+update it. A failed authentication is never stored as a sync run of its own, so an attached
+tenant that has never synced still reads as "never ran" (§4.4). Decision record:
+[ADR-0010](adr/0010-attach-tenants-with-tenant-attach-and-record-the-last-authentication-result.md).
 
 **First sync is baselined silently.** Attaching a tenant with thousands of applications will
 discover a large backlog of already-expired and soon-to-expire credentials — years of

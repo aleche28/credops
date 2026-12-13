@@ -20,4 +20,6 @@ An ADR records one decision: the context, the options we considered, what we cho
 | [0006](0006-request-application-read-all-and-user-readbasic-all-for-the-read-only-sync.md) | Request Application.Read.All and User.ReadBasic.All for the read-only sync, and delegated Application.ReadWrite.All only for management | Accepted | 2026-12-11 |
 | [0007](0007-ship-full-sync-only-in-m1-and-defer-delta-queries.md) | Ship full sync only in M1, and defer the delta-query decision past the MVP | Accepted | 2026-12-12 |
 | [0008](0008-use-azidentity-for-app-only-tokens-reading-pem-and-pfx-certificates.md) | Use azidentity for app-only Graph tokens, reading PEM and PFX certificates | Accepted | 2026-12-12 |
+| [0009](0009-keep-the-embedded-store-in-the-user-data-directory-overridable-in-config.md) | Keep the embedded store in the user data directory, overridable by a store key in the configuration file | Accepted | 2026-12-13 |
+| [0010](0010-attach-tenants-with-tenant-attach-and-record-the-last-authentication-result.md) | Attach tenants with `credops tenant attach`, recording credops' own identity and its last authentication result per tenant | Accepted | 2026-12-13 |
 <!-- adr-index:end -->
